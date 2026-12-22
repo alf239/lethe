@@ -590,6 +590,7 @@ class Agent:
         on_message: Optional[Callable[[str], Any]] = None,
         on_image: Optional[Callable[[str], Any]] = None,
         use_hippocampus: bool = True,
+        interrupt_check: Optional[Callable[[], bool]] = None,
     ) -> str:
         """Send a message and get a response.
         
@@ -598,6 +599,7 @@ class Agent:
             on_message: Optional callback for intermediate messages
             on_image: Optional callback for image attachments (screenshots)
             use_hippocampus: Whether to augment with recalled memories (default True)
+            interrupt_check: Optional callable returning True if turn should abort early
             
         Returns:
             Final assistant response
@@ -610,6 +612,10 @@ class Agent:
         if use_hippocampus:
             recent = self.memory.messages.get_recent(10)
             recall_context = await self.hippocampus.recall(message, recent)
+
+        if interrupt_check and interrupt_check():
+            self.llm._notify_status("idle")
+            return ""
         
         # Inject transient system context for this turn (quota + recall).
         transient_parts = []
@@ -631,13 +637,19 @@ class Agent:
         
         try:
             # Get response from LLM (handles tool calls internally)
-            response = await self.llm.chat(message, on_message=on_message, on_image=on_image)
+            response = await self.llm.chat(
+                message,
+                on_message=on_message,
+                on_image=on_image,
+                interrupt_check=interrupt_check,
+            )
         finally:
             # Never carry transient per-turn context into subsequent turns.
             self.llm.context.transient_system_context = ""
         
-        # Store assistant response in history
-        self.memory.messages.add("assistant", response)
+        # Store assistant response in history (skip empty aborted turns)
+        if response:
+            self.memory.messages.add("assistant", response)
         
         # Notify console of idle status
         self.llm._notify_status("idle")

@@ -303,8 +303,30 @@ class TelegramBot:
         allowed = self.settings.allowed_user_ids
         return not allowed or user_id in allowed
 
+    @staticmethod
+    def _split_message_segments(text: str) -> list[str]:
+        """Split on standalone '---' lines outside fenced code blocks."""
+        segments: list[str] = []
+        buf: list[str] = []
+        in_fence = False
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                in_fence = not in_fence
+            if not in_fence and stripped == "---":
+                seg = "\n".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf = []
+                continue
+            buf.append(line)
+        tail = "\n".join(buf).strip()
+        if tail:
+            segments.append(tail)
+        return segments
+
     async def send_message(self, chat_id: int, text: str, parse_mode: str = "Markdown"):
-        """Send a message, splitting on --- for natural pauses."""
+        """Send a message, splitting on standalone --- for natural pauses."""
         # Skip empty messages (some models return empty responses)
         if not text or not text.strip():
             logger.warning("Skipping empty message to Telegram")
@@ -312,9 +334,8 @@ class TelegramBot:
             
         MAX_LENGTH = 4000  # Telegram limit is 4096
         
-        # Split on --- for natural message breaks (human-like texting)
-        # Each segment becomes a separate message with a pause
-        segments = [s.strip() for s in text.split("---") if s.strip()]
+        # Split on standalone --- outside code blocks for natural message breaks
+        segments = self._split_message_segments(text)
         
         for i, segment in enumerate(segments):
             # Further split if segment is too long

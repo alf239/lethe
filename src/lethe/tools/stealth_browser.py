@@ -32,7 +32,9 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 # Workspace directory for persistent profiles
-WORKSPACE = os.environ.get("WORKSPACE", os.path.expanduser("~/devel/lethe/workspace"))
+WORKSPACE = os.path.expanduser(
+    os.environ.get("WORKSPACE_DIR") or os.environ.get("WORKSPACE") or "./workspace"
+)
 STEALTH_PROFILE_DIR = Path(WORKSPACE) / "browser" / "stealth_profile"
 
 # Realistic user agents (rotating)

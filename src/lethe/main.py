@@ -172,7 +172,12 @@ async def run():
                 mark_user_visible_activity("assistant image update")
             
             # Get response from agent
-            response = await agent.chat(message, on_message=on_intermediate, on_image=on_image)
+            response = await agent.chat(
+                message,
+                on_message=on_intermediate,
+                on_image=on_image,
+                interrupt_check=interrupt_check,
+            )
             
             # Check for interrupt
             if interrupt_check():

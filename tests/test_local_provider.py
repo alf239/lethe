@@ -194,3 +194,103 @@ def test_active_turn_tool_results_preserved_for_kv_cache_while_older_turns_skimm
     assert tool_msgs["call-cur-1"] == long_out
     assert tool_msgs["call-cur-2"] == long_out
 
+
+@pytest.mark.asyncio
+async def test_hippocampus_excludes_recent_by_id_not_top_relevance():
+    from lethe.memory.hippocampus import Hippocampus
+
+    store = MagicMock()
+    store.archival.search.return_value = []
+    # Ranked by relevance: top result is an OLD high-relevance hit, followed by a recent message
+    store.messages.search.return_value = [
+        {"id": "msg-old-best", "role": "user", "content": "best historical match", "created_at": "2026-01-01T10:00:00Z"},
+        {"id": "msg-recent-1", "role": "user", "content": "just said this", "created_at": "2026-12-22T10:00:00Z"},
+    ]
+    recent = [
+        {"id": "msg-recent-1", "role": "user", "content": "just said this", "created_at": "2026-12-22T10:00:00Z"},
+    ]
+    hippo = Hippocampus(store, summarizer=None, analyzer=None, enabled=True)
+    recalled = await hippo.recall("follow up", recent_messages=recent)
+    assert recalled is not None
+    assert "best historical match" in recalled
+    assert "just said this" not in recalled
+
+
+def test_function_to_schema_handles_optional_and_generics():
+    from typing import Optional
+    from lethe.tools import function_to_schema
+
+    def sample(count: Optional[int] = None, items: list[str] = None, meta: dict[str, int] = None):
+        """Sample tool."""
+
+    schema = function_to_schema(sample)
+    props = schema["parameters"]["properties"]
+    assert props["count"]["type"] == "integer"
+    assert props["items"]["type"] == "array"
+    assert props["meta"]["type"] == "object"
+
+
+@pytest.mark.asyncio
+async def test_llm_chat_aborts_tool_loop_on_interrupt():
+    cfg = LLMConfig(
+        provider="local",
+        model="local/Qwen4-35B-A3B-Uncensored",
+        api_base="http://127.0.0.1:8000/v1",
+    )
+    client = AsyncLLMClient(config=cfg, system_prompt="sys")
+
+    interrupted = {"flag": False}
+
+    def slow_tool():
+        """A tool."""
+        interrupted["flag"] = True
+        return "ok"
+
+    client.add_tool(slow_tool)
+    api_calls = 0
+
+    async def fake_call_api():
+        nonlocal api_calls
+        api_calls += 1
+        return {
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "tool_calls": [{
+                        "id": f"call-{api_calls}",
+                        "type": "function",
+                        "function": {"name": "slow_tool", "arguments": "{}"},
+                    }],
+                }
+            }]
+        }
+
+    client._call_api = fake_call_api
+    result = await client.chat("do work", interrupt_check=lambda: interrupted["flag"])
+    assert result == ""
+    assert api_calls == 1  # Stopped after first tool batch without making a 2nd API call
+
+
+def test_telegram_split_preserves_code_blocks_and_tables():
+    from lethe.telegram import TelegramBot
+
+    text = (
+        "Part 1\n\n"
+        "```yaml\n"
+        "---\n"
+        "key: value\n"
+        "---\n"
+        "```\n\n"
+        "| A | B |\n"
+        "|---|---|\n"
+        "| 1 | 2 |\n\n"
+        "---\n\n"
+        "Part 2"
+    )
+    segments = TelegramBot._split_message_segments(text)
+    assert len(segments) == 2
+    assert "```yaml\n---\nkey: value\n---\n```" in segments[0]
+    assert "|---|---|" in segments[0]
+    assert segments[1] == "Part 2"
+
+

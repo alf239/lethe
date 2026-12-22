@@ -1306,6 +1306,7 @@ class AsyncLLMClient:
         max_tool_iterations: int = 10,
         on_message: Optional[Callable] = None,
         on_image: Optional[Callable] = None,  # Callback for image attachments
+        interrupt_check: Optional[Callable[[], bool]] = None,
     ) -> str:
         """Send a message and get response, handling tool calls.
         
@@ -1337,6 +1338,9 @@ class AsyncLLMClient:
         while True:
             empty_count = 0  # Track consecutive empty responses per continuation batch
             for _ in range(max_tool_iterations):
+                if interrupt_check and interrupt_check():
+                    logger.info("LLM chat loop interrupted before API call")
+                    return ""
                 # Make API call
                 response = await self._call_api()
                 
@@ -1515,6 +1519,10 @@ class AsyncLLMClient:
                         logger.info("Early stop requested by tool — skipping further API calls")
                         self._stop_after_tool = False
                         return content or "Done."
+
+                    if interrupt_check and interrupt_check():
+                        logger.info("LLM chat loop interrupted after tool batch")
+                        return ""
 
                     if circuit_breaker_reason:
                         logger.warning(f"Circuit breaker triggered: {circuit_breaker_reason}")
