@@ -229,7 +229,7 @@ class ActorSystem:
 
     async def _create_llm_for_actor(self, actor: Actor) -> AsyncLLMClient:
         """Create an LLM client for a subagent actor."""
-        config = LLMConfig()
+        config = LLMConfig.from_settings()
         if actor.config.model:
             config.model = actor.config.model
         else:

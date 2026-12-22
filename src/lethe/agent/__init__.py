@@ -14,6 +14,7 @@ from lethe.config import Settings, get_settings
 from lethe.memory import MemoryStore, AsyncLLMClient, LLMConfig, Hippocampus
 from lethe.prompts import load_prompt_template
 from lethe.tools import get_all_tools, function_to_schema
+from lethe.utils import extract_xml_tool_calls
 
 logger = logging.getLogger(__name__)
 
@@ -161,6 +162,12 @@ class Agent:
             # Skip base64 content and huge messages
             if "base64" in content or len(content) > 10000:
                 content = f"[large content skipped: {len(content)} chars]"
+            
+            # Don't teach the summary model leaked plain-text tool calls
+            if role == "assistant" and isinstance(content, str) and "<tool_call>" in content:
+                content, leaked_calls = extract_xml_tool_calls(content)
+                if leaked_calls and not content.strip():
+                    continue
             
             formatted.append(f"{role}: {content[:500]}")
         

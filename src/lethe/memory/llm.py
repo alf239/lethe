@@ -16,7 +16,7 @@ import logging
 import litellm
 from litellm import acompletion, completion
 
-from lethe.utils import strip_model_tags
+from lethe.utils import extract_xml_tool_calls, strip_model_tags
 from lethe.memory.anthropic_oauth import AnthropicOAuth, is_oauth_available
 from lethe.memory.openai_oauth import OpenAIOAuth, is_oauth_available_openai
 from lethe.prompts import load_prompt_template
@@ -154,6 +154,21 @@ class LLMConfig:
         
         logger.info(f"LLM config: provider={self.provider}, model={self.model}, aux={self.model_aux}")
     
+    @classmethod
+    def from_settings(cls, settings=None) -> "LLMConfig":
+        """Build a config from Lethe's settings/.env (as the main agent does)."""
+        if settings is None:
+            from lethe.config import get_settings
+
+            settings = get_settings()
+        return cls(
+            provider=os.environ.get("LLM_PROVIDER", ""),
+            model=settings.llm_model,
+            model_aux=settings.llm_model_aux,
+            api_base=settings.llm_api_base,
+            context_limit=settings.llm_context_limit,
+        )
+
     def _detect_provider(self) -> str:
         """Auto-detect provider from available API keys."""
         # Check LLM_PROVIDER env var first
@@ -388,6 +403,7 @@ class ContextWindow:
         loaded_count = 0
         skipped_empty = 0
         skipped_tool = 0
+        sanitized_leaks = 0
         
         for msg in messages:
             role = msg.get("role", "user")
@@ -427,6 +443,15 @@ class ContextWindow:
             if len(str(content)) > 50000:
                 content = f"[large content: {len(str(content))} chars]"
             
+            # Strip leaked XML tool calls from assistant history. Replayed as
+            # plain text they teach the model to spell tool calls instead of
+            # emitting native ones.
+            if role == "assistant" and isinstance(content, str) and "<tool_call>" in content:
+                cleaned, leaked_calls = extract_xml_tool_calls(content)
+                if leaked_calls:
+                    content = cleaned
+                    sanitized_leaks += 1
+            
             # Skip assistant messages that have no content and no tool_calls
             if role == "assistant" and not content and not metadata.get("tool_calls"):
                 skipped_empty += 1
@@ -451,7 +476,10 @@ class ContextWindow:
             ))
             loaded_count += 1
         
-        logger.info(f"Loaded {loaded_count} messages (skipped: {skipped_tool} tool, {skipped_empty} empty)")
+        logger.info(
+            f"Loaded {loaded_count} messages (skipped: {skipped_tool} tool, "
+            f"{skipped_empty} empty; sanitized: {sanitized_leaks} leaked tool-call)"
+        )
         # Compress if needed after loading
         self._compress_if_needed(include_transient=False)
     
@@ -964,7 +992,12 @@ class AsyncLLMClient:
         on_message_persist: Optional[Callable] = None,  # Callback to persist messages
         usage_scope: str = "agent",
     ):
-        self.config = config or LLMConfig()
+        # Default to env-backed config (.env / process env via Settings) instead
+        # of the hardcoded OpenRouter defaults. A no-arg AsyncLLMClient() should
+        # route wherever the deployment says, not silently fall back to
+        # OpenRouter with a possibly-missing key (see 2026-12-22 incident:
+        # background paths were hitting qwen3-coder-next on OpenRouter, 401s).
+        self.config = config or LLMConfig.from_settings()
         self.context = ContextWindow(
             system_prompt=system_prompt,
             memory_context=memory_context,
@@ -1279,6 +1312,18 @@ class AsyncLLMClient:
                 # Handle tool calls
                 tool_calls = assistant_msg.get("tool_calls")
                 
+                # Some responses put the Qwen XML tool call in plain content
+                # instead of native tool_calls (e.g. when no tools were sent,
+                # or the model spelled the tags after seeing earlier leaks).
+                if not tool_calls and content and "<tool_call>" in content:
+                    content, recovered_calls = self._recover_xml_tool_calls(content)
+                    if recovered_calls:
+                        logger.warning(
+                            "Recovered %d tool call(s) from plain-text XML in assistant content",
+                            len(recovered_calls),
+                        )
+                        tool_calls = recovered_calls
+                
                 if tool_calls:
                     import uuid
                     empty_count = 0  # Reset on actual tool use
@@ -1462,6 +1507,12 @@ class AsyncLLMClient:
                     ))
                     response = await self._call_api_no_tools()
                     content = strip_model_tags(response["choices"][0]["message"].get("content", ""))
+                    content, leaked_calls = self._recover_xml_tool_calls(content)
+                    if leaked_calls:
+                        logger.warning(
+                            "Discarded %d tool call(s) emitted as text in final response",
+                            len(leaked_calls),
+                        )
                     if content:
                         self.context.add_message(Message(role="assistant", content=content))
                         return content
@@ -1506,6 +1557,12 @@ class AsyncLLMClient:
             logger.warning("Max continuation depth reached, requesting final response")
         response = await self._call_api_no_tools()
         content = strip_model_tags(response["choices"][0]["message"].get("content", ""))
+        content, leaked_calls = self._recover_xml_tool_calls(content)
+        if leaked_calls:
+            logger.warning(
+                "Discarded %d tool call(s) emitted as text in final response",
+                len(leaked_calls),
+            )
         
         if content:
             self.context.add_message(Message(role="assistant", content=content))
@@ -1692,16 +1749,63 @@ class AsyncLLMClient:
         
         return result
     
+    def _recover_xml_tool_calls(self, content: str):
+        """Recover Qwen XML tool calls the model emitted as plain content.
+
+        Coerces argument strings to the JSON types declared in each tool's
+        schema, as Splash does when parsing native calls.
+        """
+        cleaned, tool_calls = extract_xml_tool_calls(content)
+        for tool_call in tool_calls:
+            name = tool_call["function"]["name"]
+            entry = self._tools.get(name)
+            if not entry:
+                continue
+            schema = entry[1] or {}
+            properties = (schema.get("parameters") or {}).get("properties") or {}
+            try:
+                arguments = json.loads(tool_call["function"]["arguments"])
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(arguments, dict):
+                continue
+            for key, value in list(arguments.items()):
+                if not isinstance(value, str):
+                    continue
+                declared = (properties.get(key) or {}).get("type")
+                if declared == "string" or (
+                    isinstance(declared, list) and declared == ["string"]
+                ):
+                    continue
+                try:
+                    arguments[key] = json.loads(value)
+                except (ValueError, TypeError):
+                    pass
+            tool_call["function"]["arguments"] = json.dumps(
+                arguments, ensure_ascii=False
+            )
+        return cleaned, tool_calls
+
     async def _call_api_no_tools(self, source: str = "") -> Dict:
-        """Make API call without tools (for final response after hitting limit)."""
+        """Make the final-answer call, with tool calls forbidden.
+
+        Tools stay in the request under tool_choice="none" so the model
+        answers in plain text. Without them, Splash has no tool policy and
+        returns the model's Qwen XML tool call verbatim as message content,
+        which Lethe would send to the user as the final response.
+        """
         self.context._compress_if_needed(include_transient=False)
         self.context._drop_transient_if_over_budget()
         messages = self.context.build_messages()
         
-        logger.debug(f"API call (no tools): {len(messages)} messages")
+        logger.debug(f"API call (tools forbidden): {len(messages)} messages")
         
         kwargs = await self._get_api_kwargs()
         kwargs["messages"] = messages
+        # The OAuth paths don't forward tool_choice, so omit tools there.
+        if self.tools and not self._oauth:
+            kwargs["tools"] = [t.copy() for t in self.tools]
+            kwargs["tool_choice"] = "none"
         
         result = await self._call_with_retry(kwargs, "chat_no_tools")
         self._track_usage(result, source=source or f"{self._usage_scope}:no_tools", model=kwargs.get("model", self.config.model))

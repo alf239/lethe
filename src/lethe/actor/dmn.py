@@ -347,7 +347,7 @@ class DefaultModeNetwork:
 
     async def _create_dmn_llm(self, actor: Actor) -> AsyncLLMClient:
         """Create LLM client for DMN with configured/default model and stable prompt."""
-        config = LLMConfig()
+        config = LLMConfig.from_settings()
         if self.model_override:
             config.model = self.model_override
         elif config.model_aux:

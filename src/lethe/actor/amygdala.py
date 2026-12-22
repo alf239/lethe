@@ -224,7 +224,7 @@ class Amygdala:
         return None
 
     async def _create_amygdala_llm(self, actor: Actor) -> AsyncLLMClient:
-        config = LLMConfig()
+        config = LLMConfig.from_settings()
         # Amygdala runs on auxiliary model by default.
         if config.model_aux:
             config.model = config.model_aux
@@ -258,7 +258,7 @@ class Amygdala:
         if not recent_signals or recent_signals.startswith("(no recent"):
             return "(none)"
 
-        config = LLMConfig()
+        config = LLMConfig.from_settings()
         if config.model_aux:
             config.model = config.model_aux
         config.context_limit = min(config.context_limit, 16000)
