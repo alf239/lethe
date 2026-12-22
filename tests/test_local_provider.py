@@ -126,3 +126,71 @@ def test_brainstem_macos_rss_and_local_auth_mode(monkeypatch, tmp_path):
 
     assert snap["process_rss_mb"] == 256
     assert snap["auth_mode"] == "local"
+
+
+@pytest.mark.asyncio
+async def test_reasoning_effort_applied_per_role_with_allowed_openai_params(monkeypatch):
+    monkeypatch.delenv("LOCAL_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    cfg = LLMConfig(
+        provider="local",
+        model="local/Qwen4-35B-A3B-Uncensored",
+        api_base="http://127.0.0.1:8000/v1",
+        reasoning_effort="high",
+        reasoning_effort_aux="low",
+    )
+    client = AsyncLLMClient(config=cfg, system_prompt="sys")
+
+    main_kwargs = await client._get_api_kwargs(use_aux=False)
+    assert main_kwargs["reasoning_effort"] == "high"
+    assert "reasoning_effort" in main_kwargs["allowed_openai_params"]
+
+    aux_kwargs = await client._get_api_kwargs(use_aux=True)
+    assert aux_kwargs["reasoning_effort"] == "low"
+    assert "reasoning_effort" in aux_kwargs["allowed_openai_params"]
+
+
+def test_active_turn_tool_results_preserved_for_kv_cache_while_older_turns_skimmed():
+    cfg = LLMConfig(
+        provider="local",
+        model="local/Qwen4-35B-A3B-Uncensored",
+        api_base="http://127.0.0.1:8000/v1",
+    )
+    client = AsyncLLMClient(config=cfg, system_prompt="sys")
+    long_out = "\n".join(f"line {i}" for i in range(20))
+
+    # Earlier turn with a tool call
+    client.context.add_message(Message(role="user", content="turn 1"))
+    client.context.add_message(Message(
+        role="assistant",
+        content="",
+        tool_calls=[{"id": "call-old", "type": "function", "function": {"name": "bash", "arguments": "{}"}}],
+    ))
+    client.context.add_message(Message(role="tool", content=long_out, tool_call_id="call-old", name="bash"))
+    client.context.add_message(Message(role="assistant", content="done 1"))
+
+    # Active turn with TWO sequential tool calls
+    client.context.add_message(Message(role="user", content="turn 2"))
+    client.context.add_message(Message(
+        role="assistant",
+        content="",
+        tool_calls=[{"id": "call-cur-1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}],
+    ))
+    client.context.add_message(Message(role="tool", content=long_out, tool_call_id="call-cur-1", name="bash"))
+    client.context.add_message(Message(
+        role="assistant",
+        content="",
+        tool_calls=[{"id": "call-cur-2", "type": "function", "function": {"name": "bash", "arguments": "{}"}}],
+    ))
+    client.context.add_message(Message(role="tool", content=long_out, tool_call_id="call-cur-2", name="bash"))
+
+    built = client.context.build_messages()
+    tool_msgs = {m["tool_call_id"]: m["content"] for m in built if m["role"] == "tool"}
+
+    # Earlier turn's tool output is skimmed
+    assert "more lines skipped" in tool_msgs["call-old"]
+    # Both tool outputs in the active turn remain intact (append-only prefix)
+    assert tool_msgs["call-cur-1"] == long_out
+    assert tool_msgs["call-cur-2"] == long_out
+

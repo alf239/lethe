@@ -46,6 +46,8 @@ class Agent:
             model_aux=self.settings.llm_model_aux,  # Empty = use provider default aux
             api_base=self.settings.llm_api_base,  # Custom API URL for local providers
             context_limit=self.settings.llm_context_limit,
+            reasoning_effort=getattr(self.settings, "llm_reasoning_effort", ""),
+            reasoning_effort_aux=getattr(self.settings, "llm_reasoning_effort_aux", ""),
         )
         
         # Load system prompt from config
@@ -86,9 +88,17 @@ class Agent:
         # Add external tools (file, bash, browser)
         self.llm.add_tools(get_all_tools())
         
-        # For non-Anthropic models: embed tool reference in system prompt
-        # (Kimi K2.5 needs tools visible in context text, not just tools parameter)
-        if "claude" not in llm_config.model.lower() and "anthropic" not in llm_config.model.lower():
+        # Legacy Kimi workaround: embed a text tool reference in the system prompt.
+        # Modern native tool-calling models (Claude, GPT-5, Qwen4, Gemini) use the
+        # structured tools parameter directly; duplicating 30+ tools in prose wastes
+        # context and can nudge models toward plain-text tool calls.
+        embed_mode = os.environ.get("LLM_EMBED_TOOL_REFERENCE", "auto").strip().lower()
+        should_embed_tools = (
+            embed_mode in ("1", "true", "yes", "on")
+            or (embed_mode == "auto" and "kimi" in llm_config.model.lower())
+        )
+        self._embed_tool_reference = should_embed_tools
+        if should_embed_tools:
             self.llm.context._tool_reference = self.llm.context._build_tool_reference(self.llm.tools)
             logger.info(f"Embedded tool reference in system prompt ({len(self.llm.context._tool_reference)} chars)")
         

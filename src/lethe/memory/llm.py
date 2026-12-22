@@ -120,6 +120,8 @@ class LLMConfig:
     context_limit: int = DEFAULT_CONTEXT_LIMIT
     max_output_tokens: int = DEFAULT_MAX_OUTPUT
     temperature: float = 0.7
+    reasoning_effort: str = ""  # Optional reasoning effort (e.g. low, medium, high, xhigh)
+    reasoning_effort_aux: str = ""  # Optional reasoning effort for aux/classifier calls
 
     
     def __post_init__(self):
@@ -178,6 +180,8 @@ class LLMConfig:
             model_aux=settings.llm_model_aux,
             api_base=settings.llm_api_base,
             context_limit=settings.llm_context_limit,
+            reasoning_effort=getattr(settings, "llm_reasoning_effort", ""),
+            reasoning_effort_aux=getattr(settings, "llm_reasoning_effort_aux", ""),
         )
 
     def _detect_provider(self) -> str:
@@ -836,19 +840,27 @@ class ContextWindow:
                 time_passed_indices.append(i)
         old_time_passed_indices = set(time_passed_indices[:-1]) if len(time_passed_indices) > 1 else set()
         
-        # Find the last tool_call group (assistant with tool_calls + its tool results)
-        # Only the last group gets full content; older tool results are truncated to metadata
-        last_tool_assistant_idx = None
+        # Keep full tool results for the active turn (all tool calls since the
+        # last user message) so multi-step tool loops stay append-only and keep
+        # prefix KV caches warm. Older turns' large tool outputs are still skimmed.
+        last_user_idx = -1
         for i in range(len(timeline_messages) - 1, -1, -1):
-            if timeline_messages[i].role == "assistant" and timeline_messages[i].tool_calls:
-                last_tool_assistant_idx = i
+            if timeline_messages[i].role == "user":
+                last_user_idx = i
                 break
-        
-        # Collect tool_call_ids from the last tool group
-        last_tool_ids = set()
-        if last_tool_assistant_idx is not None:
-            for tc in timeline_messages[last_tool_assistant_idx].tool_calls:
-                last_tool_ids.add(tc.get("id", ""))
+
+        active_turn_tool_ids = set()
+        for i in range(last_user_idx + 1, len(timeline_messages)):
+            if timeline_messages[i].role == "assistant" and timeline_messages[i].tool_calls:
+                for tc in timeline_messages[i].tool_calls:
+                    active_turn_tool_ids.add(tc.get("id", ""))
+        # Fallback if no user message exists or last tool group precedes a trailing user nudge
+        if not active_turn_tool_ids:
+            for i in range(len(timeline_messages) - 1, -1, -1):
+                if timeline_messages[i].role == "assistant" and timeline_messages[i].tool_calls:
+                    for tc in timeline_messages[i].tool_calls:
+                        active_turn_tool_ids.add(tc.get("id", ""))
+                    break
         
         # Build role-separated timeline blocks.
         skip_next_assistant = False
@@ -880,8 +892,8 @@ class ContextWindow:
                             break
                 content = f"[Previously viewed image: {path}]"
             
-            # Skim old tool results — keep full content only for the last tool_call group
-            if msg.role == "tool" and msg.tool_call_id and msg.tool_call_id not in last_tool_ids:
+            # Skim old tool results — keep full content for the active turn's tool calls
+            if msg.role == "tool" and msg.tool_call_id and msg.tool_call_id not in active_turn_tool_ids:
                 content_str = content if isinstance(content, str) else str(content)
                 lines = content_str.split("\n")
                 if len(lines) > 5:
@@ -1148,6 +1160,7 @@ class AsyncLLMClient:
                     or os.environ.get("OPENAI_API_KEY")
                     or "local"
                 )
+            self._apply_reasoning_effort(comp_kwargs, use_aux=True)
             response = completion(**comp_kwargs)
             return response.choices[0].message.content or ""
         except Exception as e:
@@ -1595,7 +1608,26 @@ class AsyncLLMClient:
         
         return "Task processing limit reached. The work done so far has been saved."
     
-    async def _get_api_kwargs(self) -> Dict:
+    def _apply_reasoning_effort(self, kwargs: Dict, use_aux: bool = False) -> None:
+        """Apply optional reasoning_effort for thinking models (e.g. Qwen4/Splash, o-series)."""
+        effort = (
+            (self.config.reasoning_effort_aux or self.config.reasoning_effort)
+            if use_aux
+            else self.config.reasoning_effort
+        )
+        effort = (effort or "").strip()
+        if not effort:
+            return
+        kwargs["reasoning_effort"] = effort
+        # LiteLLM rejects reasoning_effort for unrecognized/local OpenAI-compatible
+        # model IDs unless explicitly whitelisted via allowed_openai_params.
+        if self.config.provider in ("local", "openai") or self.config.api_base:
+            allowed = list(kwargs.get("allowed_openai_params") or [])
+            if "reasoning_effort" not in allowed:
+                allowed.append("reasoning_effort")
+            kwargs["allowed_openai_params"] = allowed
+
+    async def _get_api_kwargs(self, use_aux: bool = False) -> Dict:
         """Build kwargs for litellm API call, including OAuth if needed."""
         kwargs = {
             "model": self.config.model,
@@ -1619,6 +1651,7 @@ class AsyncLLMClient:
                 "Authorization": f"Bearer {auth_token}",
                 "x-api-key": "",  # suppress default header
             }
+        self._apply_reasoning_effort(kwargs, use_aux=use_aux)
         return kwargs
     
     async def _call_with_retry(self, kwargs: Dict, log_type: str, max_retries: int = 5) -> Dict:
@@ -1854,7 +1887,7 @@ class AsyncLLMClient:
         Returns:
             The completion text
         """
-        kwargs = await self._get_api_kwargs()
+        kwargs = await self._get_api_kwargs(use_aux=use_aux)
         kwargs["messages"] = [{"role": "user", "content": prompt}]
         kwargs["temperature"] = 0.3
         kwargs["max_tokens"] = 2000
@@ -1895,7 +1928,7 @@ class AsyncLLMClient:
             if any(kw in name.lower() for kw in heartbeat_keywords):
                 task_tools.append({"type": "function", "function": schema})
         
-        kwargs = await self._get_api_kwargs()
+        kwargs = await self._get_api_kwargs(use_aux=True)
         kwargs.update({
             "model": self.config.model_aux,  # Use aux model
             "messages": messages,

@@ -228,6 +228,8 @@ class Amygdala:
         # Amygdala runs on auxiliary model by default.
         if config.model_aux:
             config.model = config.model_aux
+        if config.reasoning_effort_aux:
+            config.reasoning_effort = config.reasoning_effort_aux
         config.context_limit = min(config.context_limit, 32000)
         config.max_output_tokens = min(config.max_output_tokens, 2048)
 
@@ -261,8 +263,10 @@ class Amygdala:
         config = LLMConfig.from_settings()
         if config.model_aux:
             config.model = config.model_aux
+        if config.reasoning_effort_aux:
+            config.reasoning_effort = config.reasoning_effort_aux
         config.context_limit = min(config.context_limit, 16000)
-        config.max_output_tokens = min(config.max_output_tokens, 800)
+        config.max_output_tokens = min(config.max_output_tokens, 2048)
 
         classifier_system = load_prompt_template(
             "amygdala_seed_system",

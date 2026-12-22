@@ -52,6 +52,14 @@ class Settings(BaseSettings):
         default="",
         description="Custom API base URL for local/compatible providers (empty = use provider default)",
     )
+    llm_reasoning_effort: str = Field(
+        default="",
+        description="Reasoning effort for main model (e.g. low, medium, high, xhigh; empty = server default)",
+    )
+    llm_reasoning_effort_aux: str = Field(
+        default="",
+        description="Reasoning effort for auxiliary/classifier calls (e.g. low; empty = inherit/default)",
+    )
     llm_context_limit: int = Field(
         default=100000,
         description="Context window size in tokens",
