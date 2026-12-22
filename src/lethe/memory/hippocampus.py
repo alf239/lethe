@@ -181,7 +181,11 @@ class Hippocampus:
         
         # Step 2: Search with LLM-generated query
         archival_results = self._search_archival(search_query)
-        conversation_results = self._search_conversations(search_query, exclude_recent=5)
+        conversation_results = self._search_conversations(
+            search_query,
+            exclude_recent=5,
+            recent_messages=recent_messages,
+        )
         
         # Step 2.5: Filter for relevance (batch LLM call)
         if self.analyzer and (archival_results or conversation_results):
@@ -376,17 +380,33 @@ class Hippocampus:
         query: str,
         limit: int = 5,
         exclude_recent: int = 5,
+        recent_messages: Optional[list[dict]] = None,
     ) -> list[dict]:
         """Search conversation history, excluding very recent messages."""
         try:
             results = self.memory.messages.search(query, limit=limit + exclude_recent)
-            # Skip the most recent messages (they're already in context)
-            candidates = results[exclude_recent:] if len(results) > exclude_recent else []
+            if recent_messages is not None:
+                recent_window = recent_messages[-exclude_recent:] if exclude_recent > 0 else []
+                recent_ids = {m.get("id") for m in recent_window if m.get("id")}
+                recent_sigs = {
+                    (m.get("role", ""), m.get("created_at", ""), str(m.get("content", ""))[:120])
+                    for m in recent_window
+                }
+                candidates = [
+                    m for m in results
+                    if not (
+                        (m.get("id") and m.get("id") in recent_ids)
+                        or (m.get("role", ""), m.get("created_at", ""), str(m.get("content", ""))[:120]) in recent_sigs
+                    )
+                ]
+            else:
+                # Legacy fallback when caller does not supply recent_messages
+                candidates = results[exclude_recent:] if len(results) > exclude_recent else []
             filtered = [m for m in candidates if self._conversation_entry_allowed(m)]
             dropped = len(candidates) - len(filtered)
             if dropped > 0:
                 logger.info("Hippocampus: dropped %s tool/oversized conversation entries", dropped)
-            return filtered
+            return filtered[:limit]
         except Exception as e:
             logger.warning(f"Conversation search failed: {e}")
             return []

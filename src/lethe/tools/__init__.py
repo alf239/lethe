@@ -5,7 +5,8 @@ Tools are just Python functions. Schemas are auto-generated from type hints and 
 
 import inspect
 import re
-from typing import Callable, Any, get_type_hints, Optional
+import types
+from typing import Callable, Any, Union, get_args, get_origin, get_type_hints, Optional
 
 # Import all tool functions
 from lethe.tools.cli import (
@@ -56,9 +57,18 @@ from lethe.tools.telegram_tools import (
 
 
 def _python_type_to_json(py_type) -> str:
-    """Convert Python type to JSON schema type."""
+    """Convert Python type (including Optional/Union and generics) to JSON schema type."""
     if py_type is None or py_type == type(None):
         return "string"
+    
+    origin = get_origin(py_type)
+    if origin in (Union, types.UnionType):
+        non_none = [arg for arg in get_args(py_type) if arg is not type(None)]
+        if non_none:
+            return _python_type_to_json(non_none[0])
+        return "string"
+    if origin is not None:
+        py_type = origin
     
     type_name = getattr(py_type, "__name__", str(py_type))
     
@@ -68,6 +78,8 @@ def _python_type_to_json(py_type) -> str:
         "float": "number",
         "bool": "boolean",
         "list": "array",
+        "tuple": "array",
+        "set": "array",
         "dict": "object",
     }
     return mapping.get(type_name, "string")

@@ -224,10 +224,12 @@ class Amygdala:
         return None
 
     async def _create_amygdala_llm(self, actor: Actor) -> AsyncLLMClient:
-        config = LLMConfig()
+        config = LLMConfig.from_settings()
         # Amygdala runs on auxiliary model by default.
         if config.model_aux:
             config.model = config.model_aux
+        if config.reasoning_effort_aux:
+            config.reasoning_effort = config.reasoning_effort_aux
         config.context_limit = min(config.context_limit, 32000)
         config.max_output_tokens = min(config.max_output_tokens, 2048)
 
@@ -258,11 +260,13 @@ class Amygdala:
         if not recent_signals or recent_signals.startswith("(no recent"):
             return "(none)"
 
-        config = LLMConfig()
+        config = LLMConfig.from_settings()
         if config.model_aux:
             config.model = config.model_aux
+        if config.reasoning_effort_aux:
+            config.reasoning_effort = config.reasoning_effort_aux
         config.context_limit = min(config.context_limit, 16000)
-        config.max_output_tokens = min(config.max_output_tokens, 800)
+        config.max_output_tokens = min(config.max_output_tokens, 2048)
 
         classifier_system = load_prompt_template(
             "amygdala_seed_system",

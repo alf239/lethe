@@ -16,7 +16,7 @@ import logging
 import litellm
 from litellm import acompletion, completion
 
-from lethe.utils import strip_model_tags
+from lethe.utils import extract_xml_tool_calls, strip_model_tags
 from lethe.memory.anthropic_oauth import AnthropicOAuth, is_oauth_available
 from lethe.memory.openai_oauth import OpenAIOAuth, is_oauth_available_openai
 from lethe.prompts import load_prompt_template
@@ -76,6 +76,12 @@ PROVIDERS = {
         "default_model": "gpt-5.2",
         "default_model_aux": "gpt-5.2",
     },
+    "local": {
+        "env_key": "",  # Optional API key for local OpenAI-compatible servers (Splash, vLLM, Ollama, MLX)
+        "model_prefix": "openai/",  # LiteLLM strips only the leading openai/ and forwards model ID verbatim to api_base
+        "default_model": "",
+        "default_model_aux": "",
+    },
 }
 
 DEFAULT_PROVIDER = "openrouter"
@@ -114,6 +120,8 @@ class LLMConfig:
     context_limit: int = DEFAULT_CONTEXT_LIMIT
     max_output_tokens: int = DEFAULT_MAX_OUTPUT
     temperature: float = 0.7
+    reasoning_effort: str = ""  # Optional reasoning effort (e.g. low, medium, high, xhigh)
+    reasoning_effort_aux: str = ""  # Optional reasoning effort for aux/classifier calls
 
     
     def __post_init__(self):
@@ -125,11 +133,16 @@ class LLMConfig:
         if not provider_config:
             raise ValueError(f"Unknown provider: {self.provider}. Valid: {list(PROVIDERS.keys())}")
         
+        if self.provider == "local" and not self.api_base:
+            self.api_base = os.environ.get("LLM_API_BASE", "").strip()
+        
         prefix = provider_config["model_prefix"]
         
         # Set model from provider default if not set
         if not self.model:
             self.model = provider_config["default_model"]
+            if not self.model:
+                raise ValueError(f"LLM_MODEL must be set when using provider='{self.provider}'")
         else:
             # Add provider prefix if needed (for litellm)
             if prefix and not self.model.startswith(prefix):
@@ -137,7 +150,7 @@ class LLMConfig:
         
         # Set aux model (for heartbeats, summarization)
         if not self.model_aux:
-            self.model_aux = provider_config.get("default_model_aux", self.model)
+            self.model_aux = provider_config.get("default_model_aux") or self.model
         else:
             if prefix and not self.model_aux.startswith(prefix):
                 self.model_aux = prefix + self.model_aux
@@ -154,12 +167,34 @@ class LLMConfig:
         
         logger.info(f"LLM config: provider={self.provider}, model={self.model}, aux={self.model_aux}")
     
+    @classmethod
+    def from_settings(cls, settings=None) -> "LLMConfig":
+        """Build a config from Lethe's settings/.env (as the main agent does)."""
+        if settings is None:
+            from lethe.config import get_settings
+
+            settings = get_settings()
+        return cls(
+            provider=os.environ.get("LLM_PROVIDER", ""),
+            model=settings.llm_model,
+            model_aux=settings.llm_model_aux,
+            api_base=settings.llm_api_base,
+            context_limit=settings.llm_context_limit,
+            reasoning_effort=getattr(settings, "llm_reasoning_effort", ""),
+            reasoning_effort_aux=getattr(settings, "llm_reasoning_effort_aux", ""),
+        )
+
     def _detect_provider(self) -> str:
         """Auto-detect provider from available API keys."""
         # Check LLM_PROVIDER env var first
         provider = os.environ.get("LLM_PROVIDER", "").lower()
         if provider and provider in PROVIDERS:
             return provider
+        
+        # Explicit api_base without a cloud provider → local OpenAI-compatible server
+        if self.api_base:
+            logger.info("Auto-detected provider: local (via api_base)")
+            return "local"
         
         # Check for API keys in order of preference (skip OAuth providers)
         for name, config in PROVIDERS.items():
@@ -388,6 +423,7 @@ class ContextWindow:
         loaded_count = 0
         skipped_empty = 0
         skipped_tool = 0
+        sanitized_leaks = 0
         
         for msg in messages:
             role = msg.get("role", "user")
@@ -427,6 +463,15 @@ class ContextWindow:
             if len(str(content)) > 50000:
                 content = f"[large content: {len(str(content))} chars]"
             
+            # Strip leaked XML tool calls from assistant history. Replayed as
+            # plain text they teach the model to spell tool calls instead of
+            # emitting native ones.
+            if role == "assistant" and isinstance(content, str) and "<tool_call>" in content:
+                cleaned, leaked_calls = extract_xml_tool_calls(content)
+                if leaked_calls:
+                    content = cleaned
+                    sanitized_leaks += 1
+            
             # Skip assistant messages that have no content and no tool_calls
             if role == "assistant" and not content and not metadata.get("tool_calls"):
                 skipped_empty += 1
@@ -451,7 +496,10 @@ class ContextWindow:
             ))
             loaded_count += 1
         
-        logger.info(f"Loaded {loaded_count} messages (skipped: {skipped_tool} tool, {skipped_empty} empty)")
+        logger.info(
+            f"Loaded {loaded_count} messages (skipped: {skipped_tool} tool, "
+            f"{skipped_empty} empty; sanitized: {sanitized_leaks} leaked tool-call)"
+        )
         # Compress if needed after loading
         self._compress_if_needed(include_transient=False)
     
@@ -792,19 +840,27 @@ class ContextWindow:
                 time_passed_indices.append(i)
         old_time_passed_indices = set(time_passed_indices[:-1]) if len(time_passed_indices) > 1 else set()
         
-        # Find the last tool_call group (assistant with tool_calls + its tool results)
-        # Only the last group gets full content; older tool results are truncated to metadata
-        last_tool_assistant_idx = None
+        # Keep full tool results for the active turn (all tool calls since the
+        # last user message) so multi-step tool loops stay append-only and keep
+        # prefix KV caches warm. Older turns' large tool outputs are still skimmed.
+        last_user_idx = -1
         for i in range(len(timeline_messages) - 1, -1, -1):
-            if timeline_messages[i].role == "assistant" and timeline_messages[i].tool_calls:
-                last_tool_assistant_idx = i
+            if timeline_messages[i].role == "user":
+                last_user_idx = i
                 break
-        
-        # Collect tool_call_ids from the last tool group
-        last_tool_ids = set()
-        if last_tool_assistant_idx is not None:
-            for tc in timeline_messages[last_tool_assistant_idx].tool_calls:
-                last_tool_ids.add(tc.get("id", ""))
+
+        active_turn_tool_ids = set()
+        for i in range(last_user_idx + 1, len(timeline_messages)):
+            if timeline_messages[i].role == "assistant" and timeline_messages[i].tool_calls:
+                for tc in timeline_messages[i].tool_calls:
+                    active_turn_tool_ids.add(tc.get("id", ""))
+        # Fallback if no user message exists or last tool group precedes a trailing user nudge
+        if not active_turn_tool_ids:
+            for i in range(len(timeline_messages) - 1, -1, -1):
+                if timeline_messages[i].role == "assistant" and timeline_messages[i].tool_calls:
+                    for tc in timeline_messages[i].tool_calls:
+                        active_turn_tool_ids.add(tc.get("id", ""))
+                    break
         
         # Build role-separated timeline blocks.
         skip_next_assistant = False
@@ -836,8 +892,8 @@ class ContextWindow:
                             break
                 content = f"[Previously viewed image: {path}]"
             
-            # Skim old tool results — keep full content only for the last tool_call group
-            if msg.role == "tool" and msg.tool_call_id and msg.tool_call_id not in last_tool_ids:
+            # Skim old tool results — keep full content for the active turn's tool calls
+            if msg.role == "tool" and msg.tool_call_id and msg.tool_call_id not in active_turn_tool_ids:
                 content_str = content if isinstance(content, str) else str(content)
                 lines = content_str.split("\n")
                 if len(lines) > 5:
@@ -964,7 +1020,12 @@ class AsyncLLMClient:
         on_message_persist: Optional[Callable] = None,  # Callback to persist messages
         usage_scope: str = "agent",
     ):
-        self.config = config or LLMConfig()
+        # Default to env-backed config (.env / process env via Settings) instead
+        # of the hardcoded OpenRouter defaults. A no-arg AsyncLLMClient() should
+        # route wherever the deployment says, not silently fall back to
+        # OpenRouter with a possibly-missing key (see 2026-12-22 incident:
+        # background paths were hitting qwen3-coder-next on OpenRouter, 401s).
+        self.config = config or LLMConfig.from_settings()
         self.context = ContextWindow(
             system_prompt=system_prompt,
             memory_context=memory_context,
@@ -1082,15 +1143,25 @@ class AsyncLLMClient:
         
         # Use litellm for summarization
         try:
-            response = completion(
-                model=self.config.model_aux,
-                messages=[
+            comp_kwargs = {
+                "model": self.config.model_aux,
+                "messages": [
                     {"role": "system", "content": SUMMARIZE_PROMPT},
                     {"role": "user", "content": conversation},
                 ],
-                temperature=0.3,
-                max_tokens=500,
-            )
+                "temperature": 0.3,
+                "max_tokens": 1500,
+            }
+            if self.config.api_base:
+                comp_kwargs["api_base"] = self.config.api_base
+            if self.config.provider == "local":
+                comp_kwargs["api_key"] = (
+                    os.environ.get("LOCAL_API_KEY")
+                    or os.environ.get("OPENAI_API_KEY")
+                    or "local"
+                )
+            self._apply_reasoning_effort(comp_kwargs, use_aux=True)
+            response = completion(**comp_kwargs)
             return response.choices[0].message.content or ""
         except Exception as e:
             logger.error(f"Summarization failed: {e}")
@@ -1235,6 +1306,7 @@ class AsyncLLMClient:
         max_tool_iterations: int = 10,
         on_message: Optional[Callable] = None,
         on_image: Optional[Callable] = None,  # Callback for image attachments
+        interrupt_check: Optional[Callable[[], bool]] = None,
     ) -> str:
         """Send a message and get response, handling tool calls.
         
@@ -1266,6 +1338,9 @@ class AsyncLLMClient:
         while True:
             empty_count = 0  # Track consecutive empty responses per continuation batch
             for _ in range(max_tool_iterations):
+                if interrupt_check and interrupt_check():
+                    logger.info("LLM chat loop interrupted before API call")
+                    return ""
                 # Make API call
                 response = await self._call_api()
                 
@@ -1278,6 +1353,18 @@ class AsyncLLMClient:
                 
                 # Handle tool calls
                 tool_calls = assistant_msg.get("tool_calls")
+                
+                # Some responses put the Qwen XML tool call in plain content
+                # instead of native tool_calls (e.g. when no tools were sent,
+                # or the model spelled the tags after seeing earlier leaks).
+                if not tool_calls and content and "<tool_call>" in content:
+                    content, recovered_calls = self._recover_xml_tool_calls(content)
+                    if recovered_calls:
+                        logger.warning(
+                            "Recovered %d tool call(s) from plain-text XML in assistant content",
+                            len(recovered_calls),
+                        )
+                        tool_calls = recovered_calls
                 
                 if tool_calls:
                     import uuid
@@ -1433,6 +1520,10 @@ class AsyncLLMClient:
                         self._stop_after_tool = False
                         return content or "Done."
 
+                    if interrupt_check and interrupt_check():
+                        logger.info("LLM chat loop interrupted after tool batch")
+                        return ""
+
                     if circuit_breaker_reason:
                         logger.warning(f"Circuit breaker triggered: {circuit_breaker_reason}")
                         self.context.add_message(Message(
@@ -1462,6 +1553,12 @@ class AsyncLLMClient:
                     ))
                     response = await self._call_api_no_tools()
                     content = strip_model_tags(response["choices"][0]["message"].get("content", ""))
+                    content, leaked_calls = self._recover_xml_tool_calls(content)
+                    if leaked_calls:
+                        logger.warning(
+                            "Discarded %d tool call(s) emitted as text in final response",
+                            len(leaked_calls),
+                        )
                     if content:
                         self.context.add_message(Message(role="assistant", content=content))
                         return content
@@ -1506,6 +1603,12 @@ class AsyncLLMClient:
             logger.warning("Max continuation depth reached, requesting final response")
         response = await self._call_api_no_tools()
         content = strip_model_tags(response["choices"][0]["message"].get("content", ""))
+        content, leaked_calls = self._recover_xml_tool_calls(content)
+        if leaked_calls:
+            logger.warning(
+                "Discarded %d tool call(s) emitted as text in final response",
+                len(leaked_calls),
+            )
         
         if content:
             self.context.add_message(Message(role="assistant", content=content))
@@ -1513,7 +1616,26 @@ class AsyncLLMClient:
         
         return "Task processing limit reached. The work done so far has been saved."
     
-    async def _get_api_kwargs(self) -> Dict:
+    def _apply_reasoning_effort(self, kwargs: Dict, use_aux: bool = False) -> None:
+        """Apply optional reasoning_effort for thinking models (e.g. Qwen4/Splash, o-series)."""
+        effort = (
+            (self.config.reasoning_effort_aux or self.config.reasoning_effort)
+            if use_aux
+            else self.config.reasoning_effort
+        )
+        effort = (effort or "").strip()
+        if not effort:
+            return
+        kwargs["reasoning_effort"] = effort
+        # LiteLLM rejects reasoning_effort for unrecognized/local OpenAI-compatible
+        # model IDs unless explicitly whitelisted via allowed_openai_params.
+        if self.config.provider in ("local", "openai") or self.config.api_base:
+            allowed = list(kwargs.get("allowed_openai_params") or [])
+            if "reasoning_effort" not in allowed:
+                allowed.append("reasoning_effort")
+            kwargs["allowed_openai_params"] = allowed
+
+    async def _get_api_kwargs(self, use_aux: bool = False) -> Dict:
         """Build kwargs for litellm API call, including OAuth if needed."""
         kwargs = {
             "model": self.config.model,
@@ -1523,6 +1645,12 @@ class AsyncLLMClient:
         # Custom API base for local/compatible providers
         if self.config.api_base:
             kwargs["api_base"] = self.config.api_base
+        if self.config.provider == "local":
+            kwargs["api_key"] = (
+                os.environ.get("LOCAL_API_KEY")
+                or os.environ.get("OPENAI_API_KEY")
+                or "local"
+            )
         # Anthropic Bearer auth via ANTHROPIC_AUTH_TOKEN (instead of x-api-key)
         auth_token = os.environ.get("ANTHROPIC_AUTH_TOKEN")
         if auth_token and "anthropic" in self.config.provider:
@@ -1531,6 +1659,7 @@ class AsyncLLMClient:
                 "Authorization": f"Bearer {auth_token}",
                 "x-api-key": "",  # suppress default header
             }
+        self._apply_reasoning_effort(kwargs, use_aux=use_aux)
         return kwargs
     
     async def _call_with_retry(self, kwargs: Dict, log_type: str, max_retries: int = 5) -> Dict:
@@ -1692,16 +1821,63 @@ class AsyncLLMClient:
         
         return result
     
+    def _recover_xml_tool_calls(self, content: str):
+        """Recover Qwen XML tool calls the model emitted as plain content.
+
+        Coerces argument strings to the JSON types declared in each tool's
+        schema, as Splash does when parsing native calls.
+        """
+        cleaned, tool_calls = extract_xml_tool_calls(content)
+        for tool_call in tool_calls:
+            name = tool_call["function"]["name"]
+            entry = self._tools.get(name)
+            if not entry:
+                continue
+            schema = entry[1] or {}
+            properties = (schema.get("parameters") or {}).get("properties") or {}
+            try:
+                arguments = json.loads(tool_call["function"]["arguments"])
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(arguments, dict):
+                continue
+            for key, value in list(arguments.items()):
+                if not isinstance(value, str):
+                    continue
+                declared = (properties.get(key) or {}).get("type")
+                if declared == "string" or (
+                    isinstance(declared, list) and declared == ["string"]
+                ):
+                    continue
+                try:
+                    arguments[key] = json.loads(value)
+                except (ValueError, TypeError):
+                    pass
+            tool_call["function"]["arguments"] = json.dumps(
+                arguments, ensure_ascii=False
+            )
+        return cleaned, tool_calls
+
     async def _call_api_no_tools(self, source: str = "") -> Dict:
-        """Make API call without tools (for final response after hitting limit)."""
+        """Make the final-answer call, with tool calls forbidden.
+
+        Tools stay in the request under tool_choice="none" so the model
+        answers in plain text. Without them, Splash has no tool policy and
+        returns the model's Qwen XML tool call verbatim as message content,
+        which Lethe would send to the user as the final response.
+        """
         self.context._compress_if_needed(include_transient=False)
         self.context._drop_transient_if_over_budget()
         messages = self.context.build_messages()
         
-        logger.debug(f"API call (no tools): {len(messages)} messages")
+        logger.debug(f"API call (tools forbidden): {len(messages)} messages")
         
         kwargs = await self._get_api_kwargs()
         kwargs["messages"] = messages
+        # The OAuth paths don't forward tool_choice, so omit tools there.
+        if self.tools and not self._oauth:
+            kwargs["tools"] = [t.copy() for t in self.tools]
+            kwargs["tool_choice"] = "none"
         
         result = await self._call_with_retry(kwargs, "chat_no_tools")
         self._track_usage(result, source=source or f"{self._usage_scope}:no_tools", model=kwargs.get("model", self.config.model))
@@ -1719,7 +1895,7 @@ class AsyncLLMClient:
         Returns:
             The completion text
         """
-        kwargs = await self._get_api_kwargs()
+        kwargs = await self._get_api_kwargs(use_aux=use_aux)
         kwargs["messages"] = [{"role": "user", "content": prompt}]
         kwargs["temperature"] = 0.3
         kwargs["max_tokens"] = 2000
@@ -1760,17 +1936,19 @@ class AsyncLLMClient:
             if any(kw in name.lower() for kw in heartbeat_keywords):
                 task_tools.append({"type": "function", "function": schema})
         
-        kwargs = {
+        kwargs = await self._get_api_kwargs(use_aux=True)
+        kwargs.update({
             "model": self.config.model_aux,  # Use aux model
             "messages": messages,
             "temperature": 0.3,
             "max_tokens": 1000,
-        }
+        })
         
         # Tools disabled for lightweight heartbeat — aux models (Gemini) don't use them reliably
         # Full context heartbeat (Kimi) has tools via the main chat() method
         
         # Simple loop for tool calls (max 5 iterations — read + write + reflect)
+        import asyncio as _asyncio
         for _ in range(5):
             result = await self._call_with_retry(kwargs, "heartbeat")
             self._track_usage(result, source=f"{self._usage_scope}:heartbeat", model=kwargs.get("model", self.config.model_aux))
@@ -1788,16 +1966,15 @@ class AsyncLLMClient:
                     func_name = tool_call["function"]["name"].strip()
                     try:
                         tool_args = json.loads(tool_call["function"]["arguments"])
-                    except:
+                    except Exception:
                         tool_args = {}
                     logger.info(f"Heartbeat tool: {func_name}({tool_args})")
                     func = self.get_tool(func_name)
                     
                     if func:
                         try:
-                            import json, asyncio
                             args = json.loads(tool_call["function"]["arguments"])
-                            if asyncio.iscoroutinefunction(func):
+                            if _asyncio.iscoroutinefunction(func):
                                 tool_result = await func(**args)
                             else:
                                 tool_result = func(**args)

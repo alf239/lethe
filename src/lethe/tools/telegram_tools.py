@@ -35,10 +35,11 @@ async def telegram_send_message_async(
     text: str,
     parse_mode: str = "",
 ) -> str:
-    """Send a text message to the current Telegram chat.
+    """Send an extra text message immediately to the current Telegram chat.
     
-    Use this to send multiple separate messages instead of one long response.
-    Each call sends immediately as a separate message.
+    Your normal final assistant response is already sent to the user on Telegram
+    automatically — do NOT call this tool for ordinary replies. Only use it when
+    you intentionally need to send an additional separate message mid-task.
     
     Args:
         text: Message text to send

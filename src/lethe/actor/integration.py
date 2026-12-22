@@ -162,11 +162,14 @@ class ActorSystem:
             return actor
         self.registry.spawn = spawn_and_start
         
-        # Rebuild tool reference in system prompt (was built before stripping)
+        # Rebuild tool reference in system prompt only when enabled (e.g. Kimi)
         if hasattr(self.agent, 'llm'):
-            self.agent.llm.context._tool_reference = self.agent.llm.context._build_tool_reference(self.agent.llm.tools)
+            if getattr(self.agent, '_embed_tool_reference', False):
+                self.agent.llm.context._tool_reference = self.agent.llm.context._build_tool_reference(self.agent.llm.tools)
+                logger.info(f"Rebuilt tool reference ({len(self.agent.llm.context._tool_reference)} chars)")
+            else:
+                self.agent.llm.context._tool_reference = ""
             self.agent.llm._update_tool_budget()
-            logger.info(f"Rebuilt tool reference ({len(self.agent.llm.context._tool_reference)} chars)")
         
         # Initialize Brainstem FIRST. It supervises boot and runtime health.
         self.brainstem = Brainstem(
@@ -229,7 +232,7 @@ class ActorSystem:
 
     async def _create_llm_for_actor(self, actor: Actor) -> AsyncLLMClient:
         """Create an LLM client for a subagent actor."""
-        config = LLMConfig()
+        config = LLMConfig.from_settings()
         if actor.config.model:
             config.model = actor.config.model
         else:

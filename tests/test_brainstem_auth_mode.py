@@ -9,6 +9,8 @@ def test_brainstem_collects_openai_oauth_auth_mode(monkeypatch, tmp_path):
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    monkeypatch.delenv("LLM_API_BASE", raising=False)
 
     workspace = tmp_path / "workspace"
     memory = tmp_path / "memory"

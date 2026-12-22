@@ -21,7 +21,9 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 # Profile directory for persistent sessions (in workspace for easy access)
-WORKSPACE = os.environ.get("WORKSPACE", os.path.expanduser("~/devel/lethe/workspace"))
+WORKSPACE = os.path.expanduser(
+    os.environ.get("WORKSPACE_DIR") or os.environ.get("WORKSPACE") or "./workspace"
+)
 PROFILE_DIR = os.path.join(WORKSPACE, "browser")
 
 

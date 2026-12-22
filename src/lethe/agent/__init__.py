@@ -14,6 +14,7 @@ from lethe.config import Settings, get_settings
 from lethe.memory import MemoryStore, AsyncLLMClient, LLMConfig, Hippocampus
 from lethe.prompts import load_prompt_template
 from lethe.tools import get_all_tools, function_to_schema
+from lethe.utils import extract_xml_tool_calls
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,8 @@ class Agent:
             model_aux=self.settings.llm_model_aux,  # Empty = use provider default aux
             api_base=self.settings.llm_api_base,  # Custom API URL for local providers
             context_limit=self.settings.llm_context_limit,
+            reasoning_effort=getattr(self.settings, "llm_reasoning_effort", ""),
+            reasoning_effort_aux=getattr(self.settings, "llm_reasoning_effort_aux", ""),
         )
         
         # Load system prompt from config
@@ -85,9 +88,17 @@ class Agent:
         # Add external tools (file, bash, browser)
         self.llm.add_tools(get_all_tools())
         
-        # For non-Anthropic models: embed tool reference in system prompt
-        # (Kimi K2.5 needs tools visible in context text, not just tools parameter)
-        if "claude" not in llm_config.model.lower() and "anthropic" not in llm_config.model.lower():
+        # Legacy Kimi workaround: embed a text tool reference in the system prompt.
+        # Modern native tool-calling models (Claude, GPT-5, Qwen4, Gemini) use the
+        # structured tools parameter directly; duplicating 30+ tools in prose wastes
+        # context and can nudge models toward plain-text tool calls.
+        embed_mode = os.environ.get("LLM_EMBED_TOOL_REFERENCE", "auto").strip().lower()
+        should_embed_tools = (
+            embed_mode in ("1", "true", "yes", "on")
+            or (embed_mode == "auto" and "kimi" in llm_config.model.lower())
+        )
+        self._embed_tool_reference = should_embed_tools
+        if should_embed_tools:
             self.llm.context._tool_reference = self.llm.context._build_tool_reference(self.llm.tools)
             logger.info(f"Embedded tool reference in system prompt ({len(self.llm.context._tool_reference)} chars)")
         
@@ -161,6 +172,12 @@ class Agent:
             # Skip base64 content and huge messages
             if "base64" in content or len(content) > 10000:
                 content = f"[large content skipped: {len(content)} chars]"
+            
+            # Don't teach the summary model leaked plain-text tool calls
+            if role == "assistant" and isinstance(content, str) and "<tool_call>" in content:
+                content, leaked_calls = extract_xml_tool_calls(content)
+                if leaked_calls and not content.strip():
+                    continue
             
             formatted.append(f"{role}: {content[:500]}")
         
@@ -573,6 +590,7 @@ class Agent:
         on_message: Optional[Callable[[str], Any]] = None,
         on_image: Optional[Callable[[str], Any]] = None,
         use_hippocampus: bool = True,
+        interrupt_check: Optional[Callable[[], bool]] = None,
     ) -> str:
         """Send a message and get a response.
         
@@ -581,6 +599,7 @@ class Agent:
             on_message: Optional callback for intermediate messages
             on_image: Optional callback for image attachments (screenshots)
             use_hippocampus: Whether to augment with recalled memories (default True)
+            interrupt_check: Optional callable returning True if turn should abort early
             
         Returns:
             Final assistant response
@@ -593,6 +612,10 @@ class Agent:
         if use_hippocampus:
             recent = self.memory.messages.get_recent(10)
             recall_context = await self.hippocampus.recall(message, recent)
+
+        if interrupt_check and interrupt_check():
+            self.llm._notify_status("idle")
+            return ""
         
         # Inject transient system context for this turn (quota + recall).
         transient_parts = []
@@ -614,13 +637,19 @@ class Agent:
         
         try:
             # Get response from LLM (handles tool calls internally)
-            response = await self.llm.chat(message, on_message=on_message, on_image=on_image)
+            response = await self.llm.chat(
+                message,
+                on_message=on_message,
+                on_image=on_image,
+                interrupt_check=interrupt_check,
+            )
         finally:
             # Never carry transient per-turn context into subsequent turns.
             self.llm.context.transient_system_context = ""
         
-        # Store assistant response in history
-        self.memory.messages.add("assistant", response)
+        # Store assistant response in history (skip empty aborted turns)
+        if response:
+            self.memory.messages.add("assistant", response)
         
         # Notify console of idle status
         self.llm._notify_status("idle")
