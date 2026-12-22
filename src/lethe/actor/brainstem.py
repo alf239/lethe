@@ -14,6 +14,7 @@ import re
 import shlex
 import shutil
 import socket
+import sys
 import uuid
 from collections import deque
 from datetime import datetime, timezone
@@ -207,7 +208,11 @@ class Brainstem:
             if self.resource_checks_enabled:
                 resources = self._collect_resource_snapshot()
                 self._status["last_resource_snapshot"] = resources
-                if resources.get("tokens_per_hour", 0) >= RESOURCE_WARN_TOKENS_PER_HOUR:
+                warn_tokens = (
+                    resources.get("auth_mode") != "local"
+                    or bool(os.environ.get("BRAINSTEM_TOKENS_PER_HOUR_WARN"))
+                )
+                if warn_tokens and resources.get("tokens_per_hour", 0) >= RESOURCE_WARN_TOKENS_PER_HOUR:
                     findings.append(
                         f"high token rate: {int(resources.get('tokens_per_hour', 0))}/h"
                     )
@@ -575,10 +580,11 @@ class Brainstem:
         try:
             import resource
 
-            rss_kb = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss or 0)
-            if rss_kb > 0:
-                # Linux ru_maxrss is kilobytes.
-                data["process_rss_mb"] = int(rss_kb / 1024)
+            rss_raw = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss or 0)
+            if rss_raw > 0:
+                # macOS reports ru_maxrss in bytes; Linux reports kilobytes.
+                divisor = (1024 * 1024) if sys.platform == "darwin" else 1024
+                data["process_rss_mb"] = int(rss_raw / divisor)
         except Exception:
             pass
 
@@ -588,10 +594,19 @@ class Brainstem:
         except Exception:
             pass
 
-        if os.environ.get("ANTHROPIC_AUTH_TOKEN"):
+        provider_env = os.environ.get("LLM_PROVIDER", "").strip().lower()
+        has_local_base = bool(
+            getattr(self.settings, "llm_api_base", "")
+            or os.environ.get("LLM_API_BASE", "").strip()
+        )
+        if provider_env == "local":
+            data["auth_mode"] = "local"
+        elif os.environ.get("ANTHROPIC_AUTH_TOKEN"):
             data["auth_mode"] = "subscription_oauth"
         elif is_oauth_available_openai():
             data["auth_mode"] = "openai_subscription_oauth"
+        elif has_local_base:
+            data["auth_mode"] = "local"
         elif os.environ.get("OPENROUTER_API_KEY") or os.environ.get("OPENAI_API_KEY") or os.environ.get("ANTHROPIC_API_KEY"):
             data["auth_mode"] = "api_key_credits"
         return data

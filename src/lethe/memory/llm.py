@@ -76,6 +76,12 @@ PROVIDERS = {
         "default_model": "gpt-5.2",
         "default_model_aux": "gpt-5.2",
     },
+    "local": {
+        "env_key": "",  # Optional API key for local OpenAI-compatible servers (Splash, vLLM, Ollama, MLX)
+        "model_prefix": "openai/",  # LiteLLM strips only the leading openai/ and forwards model ID verbatim to api_base
+        "default_model": "",
+        "default_model_aux": "",
+    },
 }
 
 DEFAULT_PROVIDER = "openrouter"
@@ -125,11 +131,16 @@ class LLMConfig:
         if not provider_config:
             raise ValueError(f"Unknown provider: {self.provider}. Valid: {list(PROVIDERS.keys())}")
         
+        if self.provider == "local" and not self.api_base:
+            self.api_base = os.environ.get("LLM_API_BASE", "").strip()
+        
         prefix = provider_config["model_prefix"]
         
         # Set model from provider default if not set
         if not self.model:
             self.model = provider_config["default_model"]
+            if not self.model:
+                raise ValueError(f"LLM_MODEL must be set when using provider='{self.provider}'")
         else:
             # Add provider prefix if needed (for litellm)
             if prefix and not self.model.startswith(prefix):
@@ -137,7 +148,7 @@ class LLMConfig:
         
         # Set aux model (for heartbeats, summarization)
         if not self.model_aux:
-            self.model_aux = provider_config.get("default_model_aux", self.model)
+            self.model_aux = provider_config.get("default_model_aux") or self.model
         else:
             if prefix and not self.model_aux.startswith(prefix):
                 self.model_aux = prefix + self.model_aux
@@ -175,6 +186,11 @@ class LLMConfig:
         provider = os.environ.get("LLM_PROVIDER", "").lower()
         if provider and provider in PROVIDERS:
             return provider
+        
+        # Explicit api_base without a cloud provider → local OpenAI-compatible server
+        if self.api_base:
+            logger.info("Auto-detected provider: local (via api_base)")
+            return "local"
         
         # Check for API keys in order of preference (skip OAuth providers)
         for name, config in PROVIDERS.items():
@@ -1115,15 +1131,24 @@ class AsyncLLMClient:
         
         # Use litellm for summarization
         try:
-            response = completion(
-                model=self.config.model_aux,
-                messages=[
+            comp_kwargs = {
+                "model": self.config.model_aux,
+                "messages": [
                     {"role": "system", "content": SUMMARIZE_PROMPT},
                     {"role": "user", "content": conversation},
                 ],
-                temperature=0.3,
-                max_tokens=500,
-            )
+                "temperature": 0.3,
+                "max_tokens": 1500,
+            }
+            if self.config.api_base:
+                comp_kwargs["api_base"] = self.config.api_base
+            if self.config.provider == "local":
+                comp_kwargs["api_key"] = (
+                    os.environ.get("LOCAL_API_KEY")
+                    or os.environ.get("OPENAI_API_KEY")
+                    or "local"
+                )
+            response = completion(**comp_kwargs)
             return response.choices[0].message.content or ""
         except Exception as e:
             logger.error(f"Summarization failed: {e}")
@@ -1580,6 +1605,12 @@ class AsyncLLMClient:
         # Custom API base for local/compatible providers
         if self.config.api_base:
             kwargs["api_base"] = self.config.api_base
+        if self.config.provider == "local":
+            kwargs["api_key"] = (
+                os.environ.get("LOCAL_API_KEY")
+                or os.environ.get("OPENAI_API_KEY")
+                or "local"
+            )
         # Anthropic Bearer auth via ANTHROPIC_AUTH_TOKEN (instead of x-api-key)
         auth_token = os.environ.get("ANTHROPIC_AUTH_TOKEN")
         if auth_token and "anthropic" in self.config.provider:
@@ -1864,17 +1895,19 @@ class AsyncLLMClient:
             if any(kw in name.lower() for kw in heartbeat_keywords):
                 task_tools.append({"type": "function", "function": schema})
         
-        kwargs = {
+        kwargs = await self._get_api_kwargs()
+        kwargs.update({
             "model": self.config.model_aux,  # Use aux model
             "messages": messages,
             "temperature": 0.3,
             "max_tokens": 1000,
-        }
+        })
         
         # Tools disabled for lightweight heartbeat — aux models (Gemini) don't use them reliably
         # Full context heartbeat (Kimi) has tools via the main chat() method
         
         # Simple loop for tool calls (max 5 iterations — read + write + reflect)
+        import asyncio as _asyncio
         for _ in range(5):
             result = await self._call_with_retry(kwargs, "heartbeat")
             self._track_usage(result, source=f"{self._usage_scope}:heartbeat", model=kwargs.get("model", self.config.model_aux))
@@ -1892,16 +1925,15 @@ class AsyncLLMClient:
                     func_name = tool_call["function"]["name"].strip()
                     try:
                         tool_args = json.loads(tool_call["function"]["arguments"])
-                    except:
+                    except Exception:
                         tool_args = {}
                     logger.info(f"Heartbeat tool: {func_name}({tool_args})")
                     func = self.get_tool(func_name)
                     
                     if func:
                         try:
-                            import json, asyncio
                             args = json.loads(tool_call["function"]["arguments"])
-                            if asyncio.iscoroutinefunction(func):
+                            if _asyncio.iscoroutinefunction(func):
                                 tool_result = await func(**args)
                             else:
                                 tool_result = func(**args)
