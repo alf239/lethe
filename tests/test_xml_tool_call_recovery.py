@@ -84,7 +84,8 @@ def test_extract_leaves_malformed_or_plain_content_untouched():
         assert remaining == content
 
 
-def test_recover_coerces_arguments_to_schema_types():
+def test_recover_coerces_arguments_to_schema_types(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     config = LLMConfig(provider="openrouter", model="openrouter/local/test", api_base="http://127.0.0.1:8000/v1")
     client = AsyncLLMClient(config=config, system_prompt="test")
 
